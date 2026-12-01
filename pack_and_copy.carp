@@ -1,0 +1,209 @@
+;; =============================================================================
+;; shaders/sim/pack_and_copy.carp — 32^3 Chunk Staging Copy & Scoped f16 Pack
+;; =============================================================================
+
+(def pack-chunk-wgsl
+  "struct Params {
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read>       voxel_gpu_buffer:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       liquid_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       gas_gpu_buffer:    array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             p:                 Params;
+@group(0) @binding(4) var<storage, read_write> voxel_half_out:    array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> liquid_half_out:   array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> gas_half_out:      array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read_write> light_half_out:    array<vec2<u32>>;
+@group(0) @binding(8) var<storage, read>       staging_buffer:    array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let raw_idx = global_id.x;
+    let is_batch_clear = p._pad > 1.5;
+    let chunk_cnt = select(1u, max(1u, u32(round(p.offset_x))), is_batch_clear);
+    if (raw_idx >= chunk_cnt * 32768u) { return; }
+
+    let chunk_k = raw_idx / 32768u;
+    let idx = raw_idx % 32768u;
+    let lx = idx % 32u;
+    let ly = (idx / 32u) % 32u;
+    let lz = idx / 1024u;
+
+    let c_off = select(vec3<f32>(p.offset_x, p.offset_y, p.offset_z), staging_buffer[chunk_k].xyz, is_batch_clear);
+    let gx = (u32(c_off.x) + lx) % 160u;
+    let gy = (u32(c_off.y) + ly) % 160u;
+    let gz = (u32(c_off.z) + lz) % 160u;
+    let g_idx = gx + gy * 160u + gz * 25600u;
+
+    // Fast Zero-Read Batch Slab Clear: write known f16 rest constants directly!
+    if (is_batch_clear) {
+        let air_h = vec2<u32>(pack2x16float(vec2<f32>(0.0, 96.0)), pack2x16float(vec2<f32>(0.0, 10.0)));
+        let slp_h = vec2<u32>(pack2x16float(vec2<f32>(0.0, 0.0)),  pack2x16float(vec2<f32>(0.0, 10.0)));
+        voxel_half_out[g_idx] = air_h;
+        liquid_half_out[g_idx] = slp_h;
+        gas_half_out[g_idx] = slp_h;
+        light_half_out[g_idx] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let v = voxel_gpu_buffer[g_idx];
+    voxel_half_out[g_idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+
+    let l = liquid_gpu_buffer[g_idx];
+    liquid_half_out[g_idx] = vec2<u32>(pack2x16float(l.xy), pack2x16float(l.zw));
+
+    let g = gas_gpu_buffer[g_idx];
+    gas_half_out[g_idx] = vec2<u32>(pack2x16float(g.xy), pack2x16float(g.zw));
+
+    if (p._pad < 0.5) {
+        light_half_out[g_idx] = vec2<u32>(0u, 0u);
+    }
+}
+")
+
+(def copy-wgsl
+  "struct Params {
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read>       staging_buffer: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> voxel_gpu_buffer_read: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> voxel_gpu_buffer_write: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             p: Params;
+@group(0) @binding(4) var<storage, read_write> field_gpu_buffer_read: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> field_gpu_buffer_write: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> liquid_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> gas_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> light_gpu_buffer: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let raw_idx = global_id.x;
+    let is_batch_clear = p._pad > 1.5;
+    let chunk_cnt = select(1u, max(1u, u32(round(p.offset_x))), is_batch_clear);
+    if (raw_idx >= chunk_cnt * 32768u) { return; }
+
+    let chunk_k = raw_idx / 32768u;
+    let idx = raw_idx % 32768u;
+    let lx = idx % 32u;
+    let ly = (idx / 32u) % 32u;
+    let lz = idx / 1024u;
+
+    // Mode 2.0 (`p._pad > 1.5`): Batched Frame-0 GPU Slab Clear across `chunk_cnt` newly shifted toroidal slots!
+    let sleep_zero = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+    let air_rest_f = vec4<f32>(819.0, 0.0, 2047.9996, -1.0);
+    if (is_batch_clear) {
+        let c_off = staging_buffer[chunk_k].xyz;
+        let gx = (u32(c_off.x) + lx) % 160u;
+        let gy = (u32(c_off.y) + ly) % 160u;
+        let gz = (u32(c_off.z) + lz) % 160u;
+        let g_idx = gx + gy * 160u + gz * 25600u;
+        let air_vox = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        voxel_gpu_buffer_read[g_idx] = air_vox;
+        voxel_gpu_buffer_write[g_idx] = air_vox;
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
+        light_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        return;
+    }
+
+    let cpu_val = staging_buffer[idx];
+    let seed_fluid = cpu_val.z;
+
+    let ox = u32(p.offset_x);
+    let oy = u32(p.offset_y);
+    let oz = u32(p.offset_z);
+
+    let gx = ox + lx;
+    let gy = oy + ly;
+    let gz = oz + lz;
+    let g_idx = gx + gy * 160u + gz * 25600u;
+    
+    // Surgical Solid Patch Mode (`p._pad > 0.5`):
+    //   cpu_val.x < -8000.0 -> NO-OP (leave GPU solid, sand, stress, fluids & light 100% untouched!)
+    //   cpu_val.x < -5500.0 -> Air-SDF Tighten Halo (`-6000.0` on settle weld): `min(cur.y, cpu_val.y)` when `cur.y > 0`
+    //   cpu_val.x < -4000.0 -> Air-SDF Relax Halo (`-5000.0` on island erase): write `cpu_val.y` when `cur.y > 0`
+    //   cpu_val.x >= 0.0    -> Direct solid stamp (`cpu_val.x >= 1.0`) or detached-island erase (`cpu_val.x == 0.0`)
+    if (p._pad > 0.5) {
+        if (cpu_val.x < -8000.0) {
+            return;
+        }
+        if (cpu_val.x < -4000.0) {
+            let cur = voxel_gpu_buffer_read[g_idx];
+            if (cur.y > 0.0) {
+                let ny = select(cpu_val.y, min(cur.y, cpu_val.y), cpu_val.x < -5500.0);
+                let patched_air = vec4<f32>(0.0, ny, 0.0, 0.0);
+                voxel_gpu_buffer_read[g_idx] = patched_air;
+                voxel_gpu_buffer_write[g_idx] = patched_air;
+            }
+            return;
+        }
+        var patch_val = cpu_val;
+        if (patch_val.x == 0.0) {
+            patch_val.z = 0.0;
+        }
+        voxel_gpu_buffer_read[g_idx] = patch_val;
+        voxel_gpu_buffer_write[g_idx] = patch_val;
+        if (patch_val.y <= 0.0 && patch_val.x > 0.5) {
+            let init_f = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+            field_gpu_buffer_read[g_idx] = init_f;
+            field_gpu_buffer_write[g_idx] = init_f;
+            if (patch_val.y < -0.25) {
+                liquid_gpu_buffer[g_idx] = sleep_zero;
+                gas_gpu_buffer[g_idx] = sleep_zero;
+            }
+        } else {
+            field_gpu_buffer_read[g_idx] = air_rest_f;
+            field_gpu_buffer_write[g_idx] = air_rest_f;
+        }
+        return;
+    }
+
+    var final_val = cpu_val;
+    if (final_val.x == 0.0) {
+        final_val.z = 0.0;
+        final_val.w = 10.0;
+    } else if (final_val.x > 0.5 && final_val.w < 10.0) {
+        let cf = fract(max(0.0, final_val.w));
+        final_val.w = select(10.0, 10.0 + clamp(cf, 0.01, 0.99) * 5.90, cf > 0.005);
+    }
+
+    voxel_gpu_buffer_read[g_idx] = final_val;
+    voxel_gpu_buffer_write[g_idx] = final_val;
+    light_gpu_buffer[g_idx] = vec4<f32>(0.0);
+
+    if (final_val.y <= 0.0 && final_val.x > 0.0) {
+        let init_field = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+        field_gpu_buffer_read[g_idx] = init_field;
+        field_gpu_buffer_write[g_idx] = init_field;
+    } else {
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+    }
+
+    let abs_sf = abs(seed_fluid);
+    let f_id = floor(abs_sf + 0.0005);
+    let f_rem = abs_sf - f_id;
+    if (final_val.y > 0.0 && seed_fluid < -0.5) {
+        let l_vol = select(1.0, clamp(f_rem * 1.40, 0.03, 1.35), f_rem > 0.01);
+        liquid_gpu_buffer[g_idx] = vec4<f32>(f_id, l_vol, 0.0, 0.0);
+        gas_gpu_buffer[g_idx] = sleep_zero;
+    } else if (final_val.y > 0.0 && seed_fluid > 0.5) {
+        let g_vol = select(0.9, clamp(f_rem * 1.90, 0.05, 1.85), f_rem > 0.01);
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = vec4<f32>(f_id, g_vol, 0.0, 0.0);
+    } else {
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
+    }
+}
+")

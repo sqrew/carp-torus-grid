@@ -1,0 +1,7 @@
+;; =============================================================================
+;; torus_grid.carp — Umbrella loader for RLE ChunkArchive & Toroidal Staging WGSL
+;; =============================================================================
+
+(load "chunk_archive.carp")
+(load "pack_and_copy.carp")
+(load "sync_chunk.carp")

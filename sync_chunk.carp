@@ -1,0 +1,74 @@
+(defmodule ShadersSyncChunk
+  (def sync-chunk-wgsl
+"
+struct Material {
+    id: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    density: f32,
+    toughness: f32,
+    tags: u32,
+}
+struct Uniforms {
+    chunk_offset_x: f32,
+    chunk_offset_y: f32,
+    chunk_offset_z: f32,
+    pad: f32,
+};
+
+@group(0) @binding(0) var<storage, read> source_buffer: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dest_chunk_buffer: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> u: Uniforms;
+@group(0) @binding(3) var<storage, read> dummy3: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> materials: array<Material>;
+@group(0) @binding(5) var dummy5: texture_3d<f32>;
+@group(0) @binding(6) var dummy6: texture_3d<f32>;
+@group(0) @binding(7) var dummy7: texture_3d<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    if (global_id.x == 9999999u) {
+        let x = dummy3[0].x + materials[0].id + textureLoad(dummy5, vec3<i32>(0), 0).x + textureLoad(dummy6, vec3<i32>(0), 0).x + textureLoad(dummy7, vec3<i32>(0), 0).x;
+        dest_chunk_buffer[0].x = x;
+    }
+
+    let dest_idx = global_id.x;
+    if (dest_idx >= 32768u) {
+        return;
+    }
+    
+    let lx = dest_idx % 32u;
+    let ly = (dest_idx / 32u) % 32u;
+    let lz = dest_idx / 1024u;
+    
+    // The source buffer and fluid textures are toroidal 160x160x160 volumes
+    let gx = (u32(u.chunk_offset_x) + lx) % 160u;
+    let gy = (u32(u.chunk_offset_y) + ly) % 160u;
+    let gz = (u32(u.chunk_offset_z) + lz) % 160u;
+    let ip = vec3<i32>(i32(gx), i32(gy), i32(gz));
+
+    let src_idx = gx + gy * 160u + gz * 25600u;
+    var vox = source_buffer[src_idx];
+
+    if (vox.y > 0.0) {
+        let liq = textureLoad(dummy6, ip, 0);
+        let gas = textureLoad(dummy7, ip, 0);
+        var out_z: f32 = 0.0;
+        if (abs(liq.x) > 0.5 && liq.y >= 0.03) {
+            let lid = round(abs(liq.x));
+            let v_frac = clamp(liq.y / 1.40, 0.02, 0.98);
+            out_z = -(lid + v_frac);
+        } else if (abs(gas.x) > 0.5 && gas.y >= 0.05) {
+            let gid = round(abs(gas.x));
+            let v_frac = clamp(gas.y / 1.90, 0.02, 0.98);
+            out_z = gid + v_frac;
+        }
+        vox.z = out_z;
+    }
+
+    dest_chunk_buffer[dest_idx] = vox;
+}
+")
+)
