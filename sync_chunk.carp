@@ -10,6 +10,14 @@ struct Material {
     density: f32,
     toughness: f32,
     tags: u32,
+    viscosity: f32,
+    conductivity: f32,
+    melt_temp: f32,
+    boil_temp: f32,
+    ignition_temp: f32,
+    transitions: u32,
+    roughness: f32,
+    ior_decay: f32,
 }
 struct Uniforms {
     chunk_offset_x: f32,
@@ -43,7 +51,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let ly = (dest_idx / 32u) % 32u;
     let lz = dest_idx / 1024u;
     
-    // The source buffer and fluid textures are toroidal 160x160x160 volumes
     let gx = (u32(u.chunk_offset_x) + lx) % 160u;
     let gy = (u32(u.chunk_offset_y) + ly) % 160u;
     let gz = (u32(u.chunk_offset_z) + lz) % 160u;
@@ -56,12 +63,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let liq = textureLoad(dummy6, ip, 0);
         let gas = textureLoad(dummy7, ip, 0);
         var out_z: f32 = 0.0;
-        if (abs(liq.x) > 0.5 && liq.y >= 0.03) {
-            let lid = round(abs(liq.x));
+        let lid = round(abs(liq.x));
+        let gid = round(abs(gas.x));
+        if (lid >= 17.5 && lid <= 25.5 && liq.y >= 0.03) {
             let v_frac = clamp(liq.y / 1.40, 0.02, 0.98);
-            out_z = -(lid + v_frac);
-        } else if (abs(gas.x) > 0.5 && gas.y >= 0.05) {
-            let gid = round(abs(gas.x));
+            out_z = lid + v_frac;
+        } else if (gid >= 25.5 && gid <= 30.5 && gas.y >= 0.05) {
             let v_frac = clamp(gas.y / 1.90, 0.02, 0.98);
             out_z = gid + v_frac;
         }

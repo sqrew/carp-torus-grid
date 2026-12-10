@@ -130,21 +130,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     
     // Surgical Solid Patch Mode (`p._pad > 0.5`):
     //   cpu_val.x < -8000.0 -> NO-OP (leave GPU solid, sand, stress, fluids & light 100% untouched!)
-    //   cpu_val.x < -5500.0 -> Air-SDF Tighten Halo (`-6000.0` on settle weld): `min(cur.y, cpu_val.y)` when `cur.y > 0`
-    //   cpu_val.x < -4000.0 -> Air-SDF Relax Halo (`-5000.0` on island erase): write `cpu_val.y` when `cur.y > 0`
-    //   cpu_val.x >= 0.0    -> Direct solid stamp (`cpu_val.x >= 1.0`) or detached-island erase (`cpu_val.x == 0.0`)
+    //   otherwise           -> Direct solid stamp (`cpu_val.x >= 1.0`), falling block (`cpu_val.x < -0.5`), or erase (`0.0`)
     if (p._pad > 0.5) {
         if (cpu_val.x < -8000.0) {
-            return;
-        }
-        if (cpu_val.x < -4000.0) {
-            let cur = voxel_gpu_buffer_read[g_idx];
-            if (cur.y > 0.0) {
-                let ny = select(cpu_val.y, min(cur.y, cpu_val.y), cpu_val.x < -5500.0);
-                let patched_air = vec4<f32>(0.0, ny, 0.0, 0.0);
-                voxel_gpu_buffer_read[g_idx] = patched_air;
-                voxel_gpu_buffer_write[g_idx] = patched_air;
-            }
             return;
         }
         var patch_val = cpu_val;
@@ -190,14 +178,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         field_gpu_buffer_write[g_idx] = air_rest_f;
     }
 
+    // Unified `0..31` fluid seeding: `18..25` = Liquid, `26..30` = Gas (sign-agnostic!)
     let abs_sf = abs(seed_fluid);
     let f_id = floor(abs_sf + 0.0005);
     let f_rem = abs_sf - f_id;
-    if (final_val.y > 0.0 && seed_fluid < -0.5) {
+    if (final_val.y > 0.0 && f_id >= 17.5 && f_id <= 25.5) {
         let l_vol = select(1.0, clamp(f_rem * 1.40, 0.03, 1.35), f_rem > 0.01);
         liquid_gpu_buffer[g_idx] = vec4<f32>(f_id, l_vol, 0.0, 0.0);
         gas_gpu_buffer[g_idx] = sleep_zero;
-    } else if (final_val.y > 0.0 && seed_fluid > 0.5) {
+    } else if (final_val.y > 0.0 && f_id >= 25.5 && f_id <= 30.5) {
         let g_vol = select(0.9, clamp(f_rem * 1.90, 0.05, 1.85), f_rem > 0.01);
         liquid_gpu_buffer[g_idx] = sleep_zero;
         gas_gpu_buffer[g_idx] = vec4<f32>(f_id, g_vol, 0.0, 0.0);
